@@ -661,6 +661,7 @@ if LICENSE_PUBLIC_KEY:
 ####################################
 
 ENABLE_CUSTOM_MODEL_FALLBACK = os.environ.get('ENABLE_CUSTOM_MODEL_FALLBACK', 'False').lower() == 'true'
+ENABLE_MODEL_PROVIDER_FAILOVER = os.environ.get('ENABLE_MODEL_PROVIDER_FAILOVER', 'False').lower() == 'true'
 
 MODELS_CACHE_TTL = os.environ.get('MODELS_CACHE_TTL', '1')
 if MODELS_CACHE_TTL == '':

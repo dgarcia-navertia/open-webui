@@ -487,6 +487,7 @@ from open_webui.config import (
 )
 from open_webui.env import (
     ENABLE_CUSTOM_MODEL_FALLBACK,
+    ENABLE_MODEL_PROVIDER_FAILOVER,
     LICENSE_KEY,
     AUDIT_EXCLUDED_PATHS,
     AUDIT_INCLUDED_PATHS,
@@ -1843,29 +1844,111 @@ async def chat_completion(
         )
 
     async def process_chat(request, form_data, user, metadata, model, tasks=None):
+        def get_provider_failover_model_ids(active_model_id: str | None) -> list[str]:
+            if not ENABLE_MODEL_PROVIDER_FAILOVER:
+                return []
+
+            default_models = [
+                model_id.strip()
+                for model_id in (request.app.state.config.DEFAULT_MODELS or '').split(',')
+                if model_id and model_id.strip()
+            ]
+            return [
+                model_id
+                for model_id in default_models
+                if model_id != active_model_id and model_id in request.app.state.MODELS
+            ]
+
+        def is_retryable_provider_error(status_code: int | None, detail: str) -> bool:
+            effective_status = status_code
+            if effective_status is None and detail:
+                match = re.search(r'\[(\d{3})\]', detail)
+                if match:
+                    effective_status = int(match.group(1))
+
+            if effective_status in {408, 409, 425, 429, 500, 502, 503, 504}:
+                return True
+
+            error_text = (detail or '').lower()
+            retryable_markers = [
+                'model not found',
+                'service unavailable',
+                'temporarily unavailable',
+                'upstream',
+                'gateway',
+                'timeout',
+                'timed out',
+                'connection refused',
+                'connection reset',
+                'network error',
+                'econn',
+                'resource_exhausted',
+                'quota exceeded',
+            ]
+            return any(marker in error_text for marker in retryable_markers)
+
+        def extract_response_error(response: JSONResponse) -> tuple[int, str]:
+            try:
+                error_body = json.loads(response.body.decode('utf-8', 'replace'))
+                detail = error_body.get('error', error_body) if isinstance(error_body, dict) else error_body
+                if isinstance(detail, dict):
+                    detail = detail.get('message', detail.get('detail', str(detail)))
+                return response.status_code, str(detail)
+            except Exception:
+                return response.status_code, f'Provider returned HTTP {response.status_code}'
+
         try:
-            form_data, metadata, events = await process_chat_payload(request, form_data, user, metadata, model)
+            active_model = model
+            active_model_id = form_data.get('model')
+            fallback_model_ids = get_provider_failover_model_ids(active_model_id)
 
-            response = await chat_completion_handler(request, form_data, user)
-
-            # When the upstream provider returns an error (e.g. HTTP 400
-            # content-filter, quota exceeded), generate_chat_completion
-            # returns a JSONResponse instead of raising.  Detect this and
-            # raise so the except-block below emits chat:message:error +
-            # chat:tasks:cancel, unblocking the frontend.
-            if isinstance(response, JSONResponse) and response.status_code >= 400:
+            while True:
                 try:
-                    error_body = json.loads(response.body.decode('utf-8', 'replace'))
-                    detail = error_body.get('error', error_body) if isinstance(error_body, dict) else error_body
-                    if isinstance(detail, dict):
-                        detail = detail.get('message', detail.get('detail', str(detail)))
-                except Exception:
-                    detail = f'Provider returned HTTP {response.status_code}'
-                raise Exception(detail)
+                    form_data, metadata, events = await process_chat_payload(
+                        request, form_data, user, metadata, active_model
+                    )
 
-            ctx = await build_chat_response_context(request, form_data, user, model, metadata, tasks, events)
+                    response = await chat_completion_handler(request, form_data, user)
 
-            return await process_chat_response(response, ctx)
+                    # When the upstream provider returns an error (e.g. HTTP 400
+                    # content-filter, quota exceeded), generate_chat_completion
+                    # returns a JSONResponse instead of raising. Detect this and
+                    # raise so the except-block below emits chat:message:error +
+                    # chat:tasks:cancel, unblocking the frontend.
+                    if isinstance(response, JSONResponse) and response.status_code >= 400:
+                        status_code, detail = extract_response_error(response)
+                        raise HTTPException(status_code=status_code, detail=detail)
+
+                    ctx = await build_chat_response_context(
+                        request, form_data, user, active_model, metadata, tasks, events
+                    )
+
+                    return await process_chat_response(response, ctx)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as attempt_error:
+                    error_detail = (
+                        attempt_error.detail
+                        if isinstance(attempt_error, HTTPException)
+                        else str(attempt_error)
+                    )
+                    if not fallback_model_ids or not is_retryable_provider_error(
+                        getattr(attempt_error, 'status_code', None), error_detail
+                    ):
+                        raise
+
+                    next_model_id = fallback_model_ids.pop(0)
+                    active_model = request.app.state.MODELS[next_model_id]
+                    active_model_id = next_model_id
+
+                    form_data['model'] = next_model_id
+                    metadata['model'] = active_model
+
+                    log.warning(
+                        f'Provider failover triggered: retrying chat completion with fallback model {next_model_id}'
+                    )
+
+                    continue
         except asyncio.CancelledError:
             log.info('Chat processing was cancelled')
             try:
